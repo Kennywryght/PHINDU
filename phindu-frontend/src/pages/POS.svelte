@@ -181,7 +181,18 @@
     window.removeEventListener("popstate", handlePopState);
     window.removeEventListener("beforeunload", handleBeforeUnload);
     if (toastTimer) clearTimeout(toastTimer);
+    // Always release any body scroll lock we may have applied.
+    document.body.style.overflow = "";
   });
+
+  // Lock background scroll whenever any overlay is open so that —
+  // especially on mobile — the page behind a modal doesn't scroll
+  // away under the user's finger while they type in customer details.
+  $: if (typeof document !== "undefined") {
+    const anyOverlayOpen =
+      mobileCartOpen || showNewCustomerModal || showVariantPicker || showReceipt;
+    document.body.style.overflow = anyOverlayOpen ? "hidden" : "";
+  }
 
   $: filteredProducts = products.filter((p) =>
     p.name.toLowerCase().includes(searchTerm.trim().toLowerCase())
@@ -1695,7 +1706,11 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    z-index: 1000;
+    /* FIX: must sit ABOVE the mobile cart sheet (z 1001) so that modals
+       opened from inside the cart — e.g. the new-customer form for a
+       credit/loan sale — are always visible and interactable on mobile.
+       Previously this was 1000, which let the cart sheet cover the form. */
+    z-index: 1200;
     padding: 1rem;
   }
   .modal {
@@ -1911,7 +1926,10 @@
     }
     .fab-chevron { opacity: 0.85; }
 
-    /* Mobile cart sheet */
+    /* Mobile cart sheet
+       NOTE: z-index 1000 (backdrop) / 1001 (sheet) keeps the cart ABOVE
+       the page and FAB, but BELOW .modal-overlay (1200) so that the
+       new-customer modal opened from the cart is always on top. */
     .mobile-cart-backdrop {
       display: block;
       position: fixed;
