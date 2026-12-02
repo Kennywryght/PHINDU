@@ -74,35 +74,6 @@
     toastTimer = setTimeout(() => (toast = { ...toast, visible: false }), ms);
   }
 
-  // ---- Focus / keyboard management -----------------------------------------
-  // Touch detection is done lazily inside a try/catch so it can never
-  // throw during component init (which would blank the page).
-  let _isTouchDevice = null;
-  function isTouchDevice() {
-    if (_isTouchDevice !== null) return _isTouchDevice;
-    try {
-      _isTouchDevice =
-        typeof window !== "undefined" &&
-        typeof window.matchMedia === "function" &&
-        window.matchMedia("(pointer: coarse)").matches === true;
-    } catch {
-      _isTouchDevice = false;
-    }
-    return _isTouchDevice;
-  }
-
-  function focusScanInput() {
-    // On touch devices we never programmatically focus the scan field:
-    // that would raise the keyboard over the product grid.
-    if (!scanInputEl) return;
-    if (isTouchDevice()) return;
-    try {
-      scanInputEl.focus({ preventScroll: true });
-    } catch {
-      /* ignore — focus is best-effort */
-    }
-  }
-
   async function checkSession() {
     try {
       const res = await API.get("/sessions/current");
@@ -202,7 +173,7 @@
     window.addEventListener("beforeunload", handleBeforeUnload);
 
     await tick();
-    focusScanInput();
+    if (scanInputEl) scanInputEl.focus();
   });
 
   onDestroy(() => {
@@ -285,8 +256,7 @@
     } else {
       cart = [...cart, { ...product, qty }];
     }
-    // NOTE: deliberately no scanInputEl.focus() here — adding an item
-    // must never summon the on-screen keyboard.
+    if (scanInputEl) scanInputEl.focus();
   }
 
   function updateQty(id, qty) {
@@ -469,12 +439,12 @@
     pendingReceipt = null;
     checkoutSuccess = false;
     popModalHistory();
-    focusScanInput();
+    if (scanInputEl) scanInputEl.focus();
   }
 
   function startNewSale() {
     checkoutSuccess = false;
-    focusScanInput();
+    if (scanInputEl) scanInputEl.focus();
   }
 
   async function createCustomer() {
