@@ -75,19 +75,32 @@
   }
 
   // ---- Focus / keyboard management -----------------------------------------
-  // Focusing a text input on a touch device opens the virtual keyboard.
-  // That's expected while the shopkeeper is deliberately searching, but it
-  // must never happen as a side effect of tapping a product tile.
-  const isTouchDevice =
-    typeof window !== "undefined" &&
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(pointer: coarse)").matches;
+  // Touch detection is done lazily inside a try/catch so it can never
+  // throw during component init (which would blank the page).
+  let _isTouchDevice = null;
+  function isTouchDevice() {
+    if (_isTouchDevice !== null) return _isTouchDevice;
+    try {
+      _isTouchDevice =
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(pointer: coarse)").matches === true;
+    } catch {
+      _isTouchDevice = false;
+    }
+    return _isTouchDevice;
+  }
 
   function focusScanInput() {
     // On touch devices we never programmatically focus the scan field:
     // that would raise the keyboard over the product grid.
-    if (!scanInputEl || isTouchDevice) return;
-    scanInputEl.focus({ preventScroll: true });
+    if (!scanInputEl) return;
+    if (isTouchDevice()) return;
+    try {
+      scanInputEl.focus({ preventScroll: true });
+    } catch {
+      /* ignore — focus is best-effort */
+    }
   }
 
   async function checkSession() {
