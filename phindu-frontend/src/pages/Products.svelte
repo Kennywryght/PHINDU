@@ -64,6 +64,20 @@
   let selectedIds = new Set();
   let bulkWorking = false;
 
+  // ── Save state ──
+  // `saving` guards against double-submits: once true, handleSave()
+  // short-circuits and the modal's Save button is disabled.
+  let saving = false;
+
+  // ── Toast ──
+  let toast = { visible: false, text: "", kind: "info" };
+  let toastTimer = null;
+  function showToast(text, kind = "info", ms = 2200) {
+    toast = { visible: true, text, kind };
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => (toast = { ...toast, visible: false }), ms);
+  }
+
   // ── Attention banner ──
   let lowStockAlerts = [];
   let slowMoverAlerts = [];
@@ -97,7 +111,18 @@
 
   onMount(async () => {
     attentionDismissedToday = checkDismissedToday();
-    await Promise.all([fetchProducts(), fetchCategories(), fetchAttentionAlerts()]);
+
+    // Load products first — the table is the primary view and must paint
+    // as soon as possible.
+    await fetchProducts();
+
+    // Then kick off categories + attention alerts in parallel WITHOUT
+    // awaiting them. Categories render into the <select> the moment they
+    // arrive (the select also derives from `products`, so it's usable
+    // even before this resolves). This is what makes the page feel fast:
+    // nothing on screen waits for these two calls.
+    fetchCategories();
+    fetchAttentionAlerts();
   });
 
   async function fetchCategories() {
@@ -270,7 +295,6 @@
   }
 
   // Auto-expand parents whose variants match when the parent itself doesn't.
-  // This ensures a search that only matches variants actually reveals them.
   $: if (search.trim() || selectedCategory || reviewMode) {
     grouped.forEach((g) => {
       if (g.variants.length === 0) return;
@@ -305,7 +329,6 @@
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   })();
 
-  // ── Summary — LEAF PRODUCTS ONLY, no archived/deleted, no parents-with-children ──
   $: summary = (() => {
     let count = 0;
     let valueSell = 0;
@@ -409,8 +432,10 @@
       await fetchProducts();
       await fetchAttentionAlerts();
     } catch (err) {
-      alert(
-        "Bulk action failed: " + (err.response?.data?.detail || "Unknown error")
+      showToast(
+        "Bulk action failed: " + (err.response?.data?.detail || "Unknown error"),
+        "error",
+        3500
       );
     } finally {
       bulkWorking = false;
@@ -444,18 +469,46 @@
   }
 
   // ── Handlers ──
+
+  // Fire-and-forget refresh after a successful save. We do NOT await this
+  // from handleSave — the modal closes and the toast shows immediately,
+  // and the list catches up in the background.
+  function postSaveRefresh() {
+    fetchProducts();
+    fetchCategories();
+    fetchAttentionAlerts();
+  }
+
   async function handleSave(productData) {
+    // Double-submit guard. A second click while the first request is
+    // in flight returns immediately without firing another POST/PUT.
+    if (saving) return;
+
+    saving = true;
+    const wasEditing = !!editingProduct;
     try {
       if (editingProduct) {
         await API.put(`/products/${editingProduct.id}`, productData);
       } else {
         await API.post("/products/", productData);
       }
-      await fetchProducts();
-      await fetchCategories();
+
       closeModal();
+      showToast(
+        wasEditing ? "Product updated" : "Product created",
+        "success",
+        2000
+      );
+      postSaveRefresh();
     } catch (err) {
-      alert("Failed to save product: " + (err.response?.data?.detail || "Unknown error"));
+      showToast(
+        "Failed to save product: " +
+          (err.response?.data?.detail || "Unknown error"),
+        "error",
+        3500
+      );
+    } finally {
+      saving = false;
     }
   }
 
@@ -468,10 +521,14 @@
     if (!ok) return;
     try {
       await API.put(`/products/soft-delete/${product.id}`);
-      fetchProducts();
-      fetchAttentionAlerts();
+      showToast("Product moved to Deleted", "success");
+      postSaveRefresh();
     } catch (err) {
-      alert("Soft delete failed: " + (err.response?.data?.detail || "Unknown error"));
+      showToast(
+        "Soft delete failed: " + (err.response?.data?.detail || "Unknown error"),
+        "error",
+        3500
+      );
     }
   }
 
@@ -484,39 +541,48 @@
     if (!ok) return;
     try {
       const res = await API.delete(`/products/${product.id}`);
-      if (res.data?.soft_deleted) alert(res.data.message);
-      fetchProducts();
-      fetchAttentionAlerts();
+      if (res.data?.soft_deleted) {
+        showToast(res.data.message || "Moved to Deleted", "info", 3000);
+      } else {
+        showToast("Product deleted", "success");
+      }
+      postSaveRefresh();
     } catch (err) {
-      alert("Delete failed: " + (err.response?.data?.detail || "Unknown error"));
+      showToast(
+        "Delete failed: " + (err.response?.data?.detail || "Unknown error"),
+        "error",
+        3500
+      );
     }
   }
 
   async function handleArchive(id) {
     try {
       await API.put(`/products/archive/${id}`);
-      fetchProducts();
+      showToast("Product archived", "success");
+      postSaveRefresh();
     } catch {
-      alert("Archive failed");
+      showToast("Archive failed", "error");
     }
   }
 
   async function handleUnarchive(id) {
     try {
       await API.put(`/products/unarchive/${id}`);
-      fetchProducts();
+      showToast("Product unarchived", "success");
+      postSaveRefresh();
     } catch {
-      alert("Unarchive failed");
+      showToast("Unarchive failed", "error");
     }
   }
 
   async function handleRestore(id) {
     try {
       await API.put(`/products/restore/${id}`);
-      fetchProducts();
-      fetchAttentionAlerts();
+      showToast("Product restored", "success");
+      postSaveRefresh();
     } catch {
-      alert("Restore failed");
+      showToast("Restore failed", "error");
     }
   }
 
@@ -542,8 +608,8 @@
 
   function handleRestockSaved() {
     closeRestockModal();
-    fetchProducts();
-    fetchAttentionAlerts();
+    showToast("Stock updated", "success");
+    postSaveRefresh();
   }
 
   function openDrawer(product) {
@@ -590,9 +656,8 @@
   }
 
   function handleBatchRestockSaved() {
-    fetchProducts();
-    fetchCategories();
-    fetchAttentionAlerts();
+    showToast("Batch restock saved", "success");
+    postSaveRefresh();
   }
 
   function openWizard() {
@@ -603,9 +668,8 @@
   }
   async function handleWizardSaved() {
     showWizard = false;
-    await fetchProducts();
-    await fetchCategories();
-    await fetchAttentionAlerts();
+    showToast("Product with variants created", "success");
+    postSaveRefresh();
   }
 
   function predictionClass(pred) {
@@ -756,7 +820,6 @@
       </select>
     </div>
 
-    <!-- Summary strip — clear, only leaf products, no archived/deleted -->
     {#if !loading && filteredGroups.length > 0}
       <div class="summary-strip">
         <div class="sum-cell">
@@ -1218,6 +1281,7 @@
   {#if showModal}
     <ProductModal
       product={editingProduct}
+      saving={saving}
       on:save={(e) => handleSave(e.detail)}
       on:close={closeModal}
       on:restocked={() => fetchProducts()}
@@ -1253,6 +1317,12 @@
 
   {#if showWizard}
     <VariantWizard on:close={closeWizard} on:saved={handleWizardSaved} />
+  {/if}
+
+  {#if toast.visible}
+    <div class="toast toast-{toast.kind}" role="status">
+      {toast.text}
+    </div>
   {/if}
 </Layout>
 
@@ -2044,6 +2114,26 @@
     opacity: 0.5;
     cursor: not-allowed;
   }
+
+  /* ── Toast ── */
+  .toast {
+    position: fixed;
+    top: 1rem;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 0.7rem 1rem;
+    border-radius: 10px;
+    font-size: 0.88rem;
+    font-weight: 500;
+    z-index: 2000;
+    box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.2);
+    max-width: 90vw;
+    text-align: center;
+  }
+  .toast-info { background: #111827; color: #fff; }
+  .toast-warn { background: #fef3c7; color: #92400e; border: 1px solid #fcd34d; }
+  .toast-error { background: #fee2e2; color: #991b1b; border: 1px solid #fecaca; }
+  .toast-success { background: #dcfce7; color: #166534; border: 1px solid #86efac; }
 
   /* ── Responsive ── */
   @media (max-width: 768px) {
