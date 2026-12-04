@@ -41,12 +41,28 @@
       maximumFractionDigits: 2,
     });
   }
+
+  // Guard so a stray null item can't blank the whole list.
+  $: safeItems = Array.isArray(items) ? items.filter(Boolean) : [];
+
+  $: lineTotal = (it) =>
+    Number(it?.selling_price || 0) * Number(it?.qty || 0);
+
+  $: itemsSubtotal = safeItems.reduce((s, it) => s + lineTotal(it), 0);
+
+  $: balance = Number(sale?.total_amount || 0) - Number(sale?.amount_paid || 0);
+
+  $: showBalance =
+    !alreadyVoided &&
+    sale?.payment_status &&
+    sale.payment_status !== "paid";
 </script>
 
 <svelte:window on:keydown={handleKeydown} />
 
 <div class="receipt-overlay" role="dialog" aria-modal="true" tabindex="-1">
   <div class="receipt-modal">
+    <!-- Top action bar (screen only) -->
     <div class="receipt-actions no-print">
       <h3>Sale Receipt</h3>
       <button class="close-btn" on:click={close} type="button" aria-label="Close">
@@ -54,29 +70,37 @@
       </button>
     </div>
 
+    <!-- Printable receipt -->
     <div class="receipt" id="receipt-print-area">
-      <div class="receipt-header">
+      <header class="receipt-header">
         <h2>{shopName}</h2>
         <p class="receipt-meta">Sale Receipt</p>
-      </div>
+      </header>
 
-      <div class="receipt-info">
-        <div><span>Date</span><strong>{printedAt}</strong></div>
+      <section class="receipt-info">
+        <div class="info-row">
+          <span class="label">Date</span>
+          <strong class="value">{printedAt}</strong>
+        </div>
         {#if sale?.id}
-          <div>
-            <span>Sale ID</span>
-            <strong class="mono">{sale.id.slice(0, 8).toUpperCase()}</strong>
+          <div class="info-row">
+            <span class="label">Sale ID</span>
+            <strong class="value mono">{String(sale.id).slice(0, 8).toUpperCase()}</strong>
           </div>
         {/if}
         {#if customerName}
-          <div>
-            <span>Customer</span>
-            <strong>{customerName}</strong>
+          <div class="info-row">
+            <span class="label">Customer</span>
+            <strong class="value">{customerName}</strong>
           </div>
         {/if}
-        <div>
-          <span>Status</span>
-          <strong class="status-{alreadyVoided ? 'voided' : (sale?.payment_status || 'paid')}">
+        <div class="info-row">
+          <span class="label">Status</span>
+          <strong
+            class="value status-{alreadyVoided
+              ? 'voided'
+              : sale?.payment_status || 'paid'}"
+          >
             {#if alreadyVoided}
               Voided
             {:else if sale?.payment_status === "unpaid"}
@@ -88,57 +112,69 @@
             {/if}
           </strong>
         </div>
-      </div>
+      </section>
 
-      <!-- Rebuilt items table: Qty is a ×N badge in its own centered column;
-           price & total carry "MWK" so they can never be confused with qty. -->
-      <table class="receipt-items">
-        <thead>
-          <tr>
-            <th class="col-item">Item</th>
-            <th class="col-qty">Qty</th>
-            <th class="col-num">Price</th>
-            <th class="col-num">Total</th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each items as it}
+      <section class="receipt-items-section">
+        <table class="receipt-items">
+          <colgroup>
+            <col class="col-item" />
+            <col class="col-qty" />
+            <col class="col-num" />
+            <col class="col-num" />
+          </colgroup>
+          <thead>
             <tr>
-              <td class="col-item">{it.name}</td>
-              <td class="col-qty"><span class="qty-badge">×{it.qty}</span></td>
-              <td class="col-num">MWK {fmt(it.selling_price)}</td>
-              <td class="col-num">MWK {fmt(it.selling_price * it.qty)}</td>
+              <th class="col-item">Item</th>
+              <th class="col-qty">Qty</th>
+              <th class="col-num">Price</th>
+              <th class="col-num">Total</th>
             </tr>
-          {/each}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {#each safeItems as it}
+              <tr>
+                <td class="col-item">{it.name}</td>
+                <td class="col-qty">
+                  <span class="qty-badge">×{it.qty}</span>
+                </td>
+                <td class="col-num">MWK {fmt(it.selling_price)}</td>
+                <td class="col-num strong">MWK {fmt(lineTotal(it))}</td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </section>
 
-      <div class="receipt-totals">
-        <div class="row">
-          <span>Subtotal</span>
-          <strong>MWK {fmt(sale?.total_amount)}</strong>
+      <section class="receipt-totals">
+        <div class="total-row">
+          <span class="label">Subtotal</span>
+          <strong class="value">MWK {fmt(itemsSubtotal || sale?.total_amount)}</strong>
         </div>
-        {#if !alreadyVoided && sale?.payment_status && sale.payment_status !== "paid"}
-          <div class="row">
-            <span>Paid</span>
-            <strong>MWK {fmt(sale?.amount_paid)}</strong>
+        {#if showBalance}
+          <div class="total-row">
+            <span class="label">Paid</span>
+            <strong class="value">MWK {fmt(sale?.amount_paid)}</strong>
           </div>
-          <div class="row">
-            <span>Balance</span>
-            <strong>MWK {fmt((sale?.total_amount || 0) - (sale?.amount_paid || 0))}</strong>
+          <div class="total-row">
+            <span class="label">Balance</span>
+            <strong class="value">MWK {fmt(balance)}</strong>
           </div>
         {/if}
         {#if amountTendered != null && amountTendered > 0}
-          <div class="row">
-            <span>Cash given</span>
-            <strong>MWK {fmt(amountTendered)}</strong>
+          <div class="total-row">
+            <span class="label">Cash given</span>
+            <strong class="value">MWK {fmt(amountTendered)}</strong>
           </div>
-          <div class="row change">
-            <span>Change</span>
-            <strong>MWK {fmt(change)}</strong>
+          <div class="total-row change">
+            <span class="label">Change</span>
+            <strong class="value">MWK {fmt(change)}</strong>
           </div>
         {/if}
-      </div>
+        <div class="total-row grand">
+          <span class="label">Total</span>
+          <strong class="value">MWK {fmt(sale?.total_amount ?? itemsSubtotal)}</strong>
+        </div>
+      </section>
 
       {#if alreadyVoided && sale?.void_reason}
         <div class="voided-stamp">
@@ -147,13 +183,14 @@
         </div>
       {/if}
 
-      <div class="receipt-footer">
+      <footer class="receipt-footer">
         <p>Thank you for your business!</p>
         <p class="small">Powered by PHINDU</p>
-      </div>
+      </footer>
     </div>
 
-    <div class="receipt-actions no-print">
+    <!-- Bottom action bar (screen only) -->
+    <div class="receipt-actions no-print bottom">
       {#if canVoid && !alreadyVoided}
         <button class="btn btn-danger" on:click={requestVoid} type="button">
           <Trash2 size={16} strokeWidth={2} /> Void
@@ -172,6 +209,7 @@
 </div>
 
 <style>
+  /* ── Overlay ────────────────────────────────────────────────────────── */
   .receipt-overlay {
     position: fixed;
     inset: 0;
@@ -186,27 +224,29 @@
   .receipt-modal {
     background: var(--surface, #fff);
     border-radius: 12px;
-    max-width: 460px;
+    max-width: 480px;
     width: 100%;
     max-height: 92vh;
-    overflow-y: auto;
+    overflow: hidden;
     display: flex;
     flex-direction: column;
     box-shadow: 0 20px 40px -10px rgba(0, 0, 0, 0.3);
+    min-width: 0;
   }
 
+  /* ── Action bars ───────────────────────────────────────────────────── */
   .receipt-actions {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    padding: 0.85rem 1rem;
+    padding: 0.75rem 1rem;
     border-bottom: 1px solid var(--border, #e5e7eb);
     gap: 0.5rem;
+    flex-shrink: 0;
   }
-  .receipt-actions:last-child {
+  .receipt-actions.bottom {
     border-bottom: none;
     border-top: 1px solid var(--border, #e5e7eb);
-    justify-content: space-between;
   }
   .receipt-actions h3 {
     margin: 0;
@@ -232,14 +272,22 @@
     background: var(--background, #f9fafb);
   }
 
+  /* ── Receipt body ──────────────────────────────────────────────────── */
+  /* The receipt itself scrolls if it gets tall, while the top and bottom
+     action bars stay reachable. This is what stops the buttons from being
+     pushed off-screen on mobile when there are many items. */
   .receipt {
     padding: 1.25rem 1.25rem 1.5rem;
-    font-family: "SF Mono", Consolas, monospace;
+    font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
     font-size: 0.85rem;
     color: #111827;
     font-variant-numeric: tabular-nums;
+    overflow-y: auto;
+    min-height: 0;
+    overflow-x: hidden;
   }
 
+  /* ── Header ────────────────────────────────────────────────────────── */
   .receipt-header {
     text-align: center;
     margin-bottom: 1rem;
@@ -248,10 +296,11 @@
   }
   .receipt-header h2 {
     margin: 0 0 0.25rem;
-    font-size: 1.1rem;
+    font-size: 1.15rem;
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.06em;
+    overflow-wrap: break-word;
   }
   .receipt-meta {
     margin: 0;
@@ -261,51 +310,57 @@
     letter-spacing: 0.08em;
   }
 
+  /* ── Info block ────────────────────────────────────────────────────── */
   .receipt-info {
     display: flex;
     flex-direction: column;
-    gap: 0.25rem;
-    margin-bottom: 0.85rem;
-    font-size: 0.78rem;
+    gap: 0.3rem;
+    margin-bottom: 1rem;
+    font-size: 0.8rem;
   }
-  .receipt-info div {
-    display: flex;
-    justify-content: space-between;
-    gap: 0.5rem;
+  .info-row {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 0.75rem;
+    align-items: baseline;
   }
-  .receipt-info span {
+  .info-row .label {
     color: #6b7280;
+    white-space: nowrap;
   }
-  .receipt-info strong {
+  .info-row .value {
     text-align: right;
     font-weight: 600;
+    overflow-wrap: break-word;
+    min-width: 0;
   }
   .mono {
     font-family: inherit;
   }
-  .status-paid {
-    color: #166534;
-  }
-  .status-unpaid {
-    color: #b45309;
-  }
-  .status-partial {
-    color: #b45309;
-  }
-  .status-voided {
-    color: #991b1b;
-  }
+  .status-paid { color: #166534; }
+  .status-unpaid { color: #b45309; }
+  .status-partial { color: #b45309; }
+  .status-voided { color: #991b1b; }
 
-  /* ── Items table ──
-     Fixed layout so columns never shift between rows.
-     Qty gets its own centered column with a "×N" badge. */
+  /* ── Items table ───────────────────────────────────────────────────── */
+  /* table-layout: fixed with explicit col widths means a long product
+     name wraps inside its cell and can never push the qty / price / total
+     columns out of alignment. Price and total are nowrap, so "MWK
+     12,345.00" can never fall onto a second line and collide with the
+     row below. */
+  .receipt-items-section {
+    margin-bottom: 0.85rem;
+  }
   .receipt-items {
     width: 100%;
     border-collapse: collapse;
-    font-size: 0.8rem;
-    margin-bottom: 0.85rem;
     table-layout: fixed;
+    font-size: 0.8rem;
   }
+  .receipt-items .col-item { width: 44%; }
+  .receipt-items .col-qty  { width: 12%; }
+  .receipt-items .col-num  { width: 22%; }
+
   .receipt-items th {
     text-align: left;
     font-size: 0.68rem;
@@ -316,16 +371,12 @@
     border-bottom: 1px solid #e5e7eb;
     padding: 0.35rem 0;
   }
-  .col-item {
-    width: 46%;
-    text-align: left;
-  }
-  .col-qty {
-    width: 12%;
+  .receipt-items th.col-qty,
+  .receipt-items td.col-qty {
     text-align: center;
   }
-  .col-num {
-    width: 21%;
+  .receipt-items th.col-num,
+  .receipt-items td.col-num {
     text-align: right;
     white-space: nowrap;
   }
@@ -333,14 +384,15 @@
     padding: 0.4rem 0;
     border-bottom: 1px dashed #f3f4f6;
     vertical-align: top;
+    overflow-wrap: break-word;
     word-break: break-word;
   }
-  .receipt-items td.col-qty {
-    text-align: center;
-  }
+  .receipt-items td.col-qty,
   .receipt-items td.col-num {
-    text-align: right;
-    white-space: nowrap;
+    word-break: normal;
+  }
+  .receipt-items td.col-num.strong {
+    font-weight: 600;
   }
   .qty-badge {
     display: inline-block;
@@ -351,28 +403,53 @@
     font-size: 0.72rem;
     font-weight: 700;
     line-height: 1.3;
+    white-space: nowrap;
   }
 
+  /* ── Totals block ──────────────────────────────────────────────────── */
+  /* grid-template-columns: 1fr auto aligns every label left and every
+     value right, no matter how long the value is. This is what stops
+     "MWK 12,345.00" from shoving the label off to the left. */
   .receipt-totals {
-    padding-top: 0.5rem;
+    padding-top: 0.6rem;
     border-top: 2px dashed #d1d5db;
     display: flex;
     flex-direction: column;
-    gap: 0.3rem;
+    gap: 0.35rem;
     margin-bottom: 1rem;
   }
-  .receipt-totals .row {
-    display: flex;
-    justify-content: space-between;
+  .total-row {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 0.75rem;
+    align-items: baseline;
     font-size: 0.82rem;
   }
-  .receipt-totals .row strong {
-    font-weight: 700;
+  .total-row .label {
+    color: #374151;
+    min-width: 0;
+    overflow-wrap: break-word;
   }
-  .receipt-totals .row.change strong {
+  .total-row .value {
+    font-weight: 600;
+    text-align: right;
+    white-space: nowrap;
+  }
+  .total-row.change .value {
     color: #166534;
   }
+  .total-row.grand {
+    margin-top: 0.35rem;
+    padding-top: 0.5rem;
+    border-top: 1px solid #e5e7eb;
+    font-size: 0.95rem;
+  }
+  .total-row.grand .value {
+    font-weight: 800;
+    font-size: 1rem;
+  }
 
+  /* ── Voided stamp ──────────────────────────────────────────────────── */
   .voided-stamp {
     display: flex;
     flex-direction: column;
@@ -384,6 +461,7 @@
     margin-bottom: 1rem;
     color: #991b1b;
     text-align: center;
+    overflow-wrap: break-word;
   }
   .voided-stamp strong {
     font-size: 1.1rem;
@@ -395,6 +473,7 @@
     font-style: italic;
   }
 
+  /* ── Footer ────────────────────────────────────────────────────────── */
   .receipt-footer {
     text-align: center;
     padding-top: 0.6rem;
@@ -411,6 +490,7 @@
     letter-spacing: 0.08em;
   }
 
+  /* ── Buttons ───────────────────────────────────────────────────────── */
   .btn {
     display: inline-flex;
     align-items: center;
@@ -421,6 +501,7 @@
     cursor: pointer;
     font-weight: 500;
     font-size: 0.9rem;
+    white-space: nowrap;
   }
   .btn-primary {
     background: var(--primary, #0f6b3e);
@@ -447,6 +528,36 @@
     border-color: #b91c1c;
   }
 
+  /* ── Mobile ────────────────────────────────────────────────────────── */
+  @media (max-width: 480px) {
+    .receipt-overlay {
+      padding: 0;
+      align-items: flex-end;
+    }
+    .receipt-modal {
+      border-radius: 16px 16px 0 0;
+      max-height: 94dvh;
+    }
+    .receipt {
+      padding: 1rem;
+      font-size: 0.82rem;
+    }
+    .receipt-actions {
+      padding: 0.65rem 0.85rem;
+    }
+    .receipt-actions.bottom {
+      flex-wrap: wrap;
+    }
+    .action-right {
+      flex: 1;
+      justify-content: flex-end;
+    }
+    .receipt-items .col-item { width: 40%; }
+    .receipt-items .col-qty  { width: 14%; }
+    .receipt-items .col-num  { width: 23%; }
+  }
+
+  /* ── Print ─────────────────────────────────────────────────────────── */
   @media print {
     .no-print {
       display: none !important;
@@ -462,12 +573,14 @@
       border-radius: 0;
       max-width: none;
       max-height: none;
+      overflow: visible;
     }
     .receipt {
-      padding: 0.5rem;
+      padding: 0;
+      overflow: visible;
+      font-size: 11pt;
     }
-    /* :global() is required because we genuinely need to hide the whole
-       page during print — scoping would break this behavior. */
+    /* Hide the rest of the app during print, keep only the receipt. */
     :global(body *) {
       visibility: hidden;
     }
