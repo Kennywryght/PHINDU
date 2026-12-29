@@ -684,7 +684,9 @@ def test_permanent_delete_refuses_if_sold(owner_client, sample_product):
     body = res.json()
     assert body["soft_deleted"] is True
     assert "sales" in body["message"].lower() or "history" in body["message"].lower()
-    # ─── TIER 3.1: BATCH RESTOCK ─────────────────────────────────────
+
+
+# ─── TIER 3.1: BATCH RESTOCK ─────────────────────────────────────
 
 
 def test_batch_restock_happy_path(owner_client):
@@ -805,8 +807,9 @@ def test_list_categories_shop_scoped(owner_client, app_client):
     )
     assert res.status_code == 200
     assert res.json() == []
-    
- # ─── TIER 3.3: /products/bulk (Variant Wizard) ───────────────────
+
+
+# ─── TIER 3.3: /products/bulk (Variant Wizard) ───────────────────
 
 
 def test_bulk_create_standalone(owner_client):
@@ -1008,5 +1011,388 @@ def test_cashier_cannot_bulk_soft_delete(cashier_client, sample_product):
     res = cashier_client.post(
         "/products/bulk-soft-delete",
         json={"product_ids": [sample_product["id"]]},
+    )
+    assert res.status_code == 403
+
+
+# ═════════════════════════════════════════════════════════════════
+# NEW INVENTORY / PACKAGING / PRICING TESTS (Step 2.1-2.3)
+# ═════════════════════════════════════════════════════════════════
+
+
+def _get_retail_location(client):
+    """Fetch the seeded 'retail' location id for the current shop."""
+    res = client.get("/inventory/locations")
+    assert res.status_code == 200
+    locs = res.json()
+    retail = next((l for l in locs if l["name"] == "retail"), None)
+    assert retail is not None, "Seeded retail location missing"
+    return retail["id"]
+
+
+def _get_wholesale_location(client):
+    res = client.get("/inventory/locations")
+    assert res.status_code == 200
+    locs = res.json()
+    wholesale = next((l for l in locs if l["name"] == "wholesale"), None)
+    assert wholesale is not None, "Seeded wholesale location missing"
+    return wholesale["id"]
+
+
+# ─── Enriched product output ─────────────────────────────────────
+
+
+def test_product_out_includes_new_fields(owner_client):
+    """ProductOut now returns pack_sizes, price_tiers, location_stock, unit_cost."""
+    res = _create_product(owner_client, name="Enriched", stock_qty=0)
+    data = res.json()
+    assert "pack_sizes" in data
+    assert "price_tiers" in data
+    assert "location_stock" in data
+    assert "unit_cost" in data
+    # Empty on creation
+    assert data["pack_sizes"] == []
+    assert data["price_tiers"] == []
+    assert data["unit_cost"] is None
+
+
+def test_seeded_locations_exist_for_shop(owner_client):
+    """Migration seeded retail + wholesale locations per shop."""
+    res = owner_client.get("/inventory/locations")
+    assert res.status_code == 200
+    locs = res.json()
+    names = {l["name"] for l in locs}
+    assert "retail" in names
+    assert "wholesale" in names
+    # Exactly one of them is default
+    defaults = [l for l in locs if l["is_default"]]
+    assert len(defaults) == 1
+    assert defaults[0]["name"] == "retail"
+
+
+# ─── Pack sizes & price tiers via create_product ─────────────────
+
+
+def test_create_product_with_pack_sizes_and_tiers(owner_client):
+    """POST /products/ accepts nested pack_sizes and price_tiers."""
+    res = owner_client.post(
+        "/products/",
+        json={
+            "name": "Soda",
+            "category": "Drinks",
+            "type": "variant",
+            "unit": "piece",
+            "selling_price": 0,
+            "purchase_price": 0,
+            "stock_qty": 0,
+            "pack_sizes": [
+                {"name": "carton", "base_quantity": 12},
+                {"name": "case", "base_quantity": 24},
+            ],
+            "price_tiers": [
+                {"tier": "retail", "price": 500},
+                {"tier": "wholesale", "price": 480},
+            ],
+        },
+    )
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert len(data["pack_sizes"]) == 2
+    pack_names = {p["name"] for p in data["pack_sizes"]}
+    assert pack_names == {"carton", "case"}
+    assert len(data["price_tiers"]) == 2
+    tiers = {t["tier"] for t in data["price_tiers"]}
+    assert tiers == {"retail", "wholesale"}
+
+
+def test_create_product_rejects_invalid_pack_quantity(owner_client):
+    """Pack base_quantity must be > 0."""
+    res = owner_client.post(
+        "/products/",
+        json={
+            "name": "BadPack",
+            "type": "variant",
+            "unit": "piece",
+            "pack_sizes": [{"name": "carton", "base_quantity": 0}],
+        },
+    )
+    assert res.status_code == 422  # pydantic gt=0
+
+
+def test_create_product_rejects_invalid_tier(owner_client):
+    """Price tier must be 'retail' or 'wholesale'."""
+    res = owner_client.post(
+        "/products/",
+        json={
+            "name": "BadTier",
+            "type": "variant",
+            "unit": "piece",
+            "price_tiers": [{"tier": "vip", "price": 100}],
+        },
+    )
+    assert res.status_code == 422
+
+
+def test_create_product_rejects_foreign_pack_size_id(owner_client):
+    """A price_tier pointing at another product's pack_size is rejected."""
+    a = owner_client.post(
+        "/products/",
+        json={
+            "name": "ProductA",
+            "type": "variant",
+            "unit": "piece",
+            "pack_sizes": [{"name": "carton", "base_quantity": 12}],
+        },
+    ).json()
+    foreign_pack_id = a["pack_sizes"][0]["id"]
+
+    res = owner_client.post(
+        "/products/",
+        json={
+            "name": "ProductB",
+            "type": "variant",
+            "unit": "piece",
+            "price_tiers": [
+                {"tier": "retail", "price": 100, "pack_size_id": foreign_pack_id}
+            ],
+        },
+    )
+    assert res.status_code == 400
+    assert "pack_size_id" in res.json()["detail"].lower()
+
+
+# ─── Unit-cost derivation via intake ─────────────────────────────
+
+
+def test_intake_derives_unit_cost(owner_client):
+    """Intake with pack_quantity + total_cost → derived unit cost, shown on product."""
+    product = _create_product(
+        owner_client,
+        name="Intake Product",
+        stock_qty=0,
+        pack_sizes=[{"name": "carton", "base_quantity": 12}],
+    ).json()
+    pack_id = product["pack_sizes"][0]["id"]
+    retail_id = _get_retail_location(owner_client)
+
+    res = owner_client.post(
+        "/inventory/intake",
+        json={
+            "product_id": product["id"],
+            "location_id": retail_id,
+            "pack_size_id": pack_id,
+            "pack_quantity": 2,
+            "total_cost": 24000,
+        },
+    )
+    assert res.status_code == 200, res.text
+    data = res.json()
+    # 2 cartons * 12 pieces = 24 base units; 24000 / 24 = 1000 per piece
+    assert data["quantity_base"] == 24
+    assert data["unit_cost"] == 1000.0
+    assert data["total_cost"] == 24000
+    assert data["new_balance"] == 24
+
+    # Product now exposes the derived unit_cost
+    product_after = owner_client.get(f"/products/{product['id']}").json()
+    assert product_after["unit_cost"] == 1000.0
+    # location_stock shows the 24 units at retail
+    loc_stock = {ls["location_name"]: ls["quantity"] for ls in product_after["location_stock"]}
+    assert loc_stock.get("retail") == 24
+
+
+def test_intake_without_pack_uses_base_units(owner_client):
+    """No pack_size_id → pack_quantity is treated as base units."""
+    product = _create_product(owner_client, name="BulkIntake", stock_qty=0).json()
+    retail_id = _get_retail_location(owner_client)
+
+    res = owner_client.post(
+        "/inventory/intake",
+        json={
+            "product_id": product["id"],
+            "location_id": retail_id,
+            "pack_quantity": 10,
+            "total_cost": 5000,
+        },
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["quantity_base"] == 10
+    assert data["unit_cost"] == 500.0
+
+
+def test_intake_requires_total_cost(owner_client):
+    """total_cost is mandatory; omitting it → 422."""
+    product = _create_product(owner_client, name="NoCost", stock_qty=0).json()
+    retail_id = _get_retail_location(owner_client)
+
+    res = owner_client.post(
+        "/inventory/intake",
+        json={
+            "product_id": product["id"],
+            "location_id": retail_id,
+            "pack_quantity": 5,
+        },
+    )
+    assert res.status_code == 422
+
+
+def test_intake_rejects_zero_cost_ok_but_negative_rejected(owner_client):
+    """total_cost=0 is allowed (e.g. free sample); negative is not."""
+    product = _create_product(owner_client, name="FreeSample", stock_qty=0).json()
+    retail_id = _get_retail_location(owner_client)
+
+    res = owner_client.post(
+        "/inventory/intake",
+        json={
+            "product_id": product["id"],
+            "location_id": retail_id,
+            "pack_quantity": 5,
+            "total_cost": -1,
+        },
+    )
+    assert res.status_code == 422
+
+
+def test_intake_shop_scoped(owner_client, app_client):
+    """Shop B cannot intake stock into Shop A's product."""
+    product = _create_product(owner_client, name="ShopAOnly", stock_qty=0).json()
+    # Fetch shop A's retail location id
+    retail_id = _get_retail_location(owner_client)
+
+    app_client.post(
+        "/auth/register",
+        json={
+            "shop_name": "Shop B",
+            "full_name": "Owner B",
+            "email": "owner-b-intake@test.com",
+            "password": "test1234",
+        },
+    )
+    token_b = app_client.post(
+        "/auth/login",
+        data={"username": "owner-b-intake@test.com", "password": "test1234"},
+    ).json()["access_token"]
+
+    res = app_client.post(
+        "/inventory/intake",
+        json={
+            "product_id": product["id"],
+            "location_id": retail_id,
+            "pack_quantity": 10,
+            "total_cost": 1000,
+        },
+        headers={"Authorization": f"Bearer {token_b}"},
+    )
+    assert res.status_code in (400, 404)
+
+
+# ─── Search & pagination ─────────────────────────────────────────
+
+
+def test_products_search_by_name(owner_client):
+    _create_product(owner_client, name="Mango Juice", stock_qty=1)
+    _create_product(owner_client, name="Orange Soda", stock_qty=1)
+    _create_product(owner_client, name="Apple Cider", stock_qty=1)
+
+    res = owner_client.get("/products/?q=mango")
+    assert res.status_code == 200
+    data = res.json()
+    names = [p["name"] for p in data]
+    assert "Mango Juice" in names
+    assert "Orange Soda" not in names
+
+
+def test_products_search_by_category(owner_client):
+    _create_product(owner_client, name="X", category="Beverages", stock_qty=1)
+    _create_product(owner_client, name="Y", category="Snacks", stock_qty=1)
+
+    res = owner_client.get("/products/?q=beverage")
+    assert res.status_code == 200
+    names = [p["name"] for p in res.json()]
+    assert "X" in names
+    assert "Y" not in names
+
+
+def test_products_pagination_limit_offset(owner_client):
+    # Create 5 products with predictable names
+    for i in range(5):
+        _create_product(owner_client, name=f"PagingItem {i}", stock_qty=1)
+
+    page1 = owner_client.get("/products/?limit=2&offset=0&q=PagingItem").json()
+    page2 = owner_client.get("/products/?limit=2&offset=2&q=PagingItem").json()
+    page3 = owner_client.get("/products/?limit=2&offset=4&q=PagingItem").json()
+
+    assert len(page1) == 2
+    assert len(page2) == 2
+    assert len(page3) == 1
+    all_ids = {p["id"] for p in page1 + page2 + page3}
+    assert len(all_ids) == 5
+
+
+def test_products_no_limit_returns_all(owner_client):
+    """Backward compatibility: no limit param → all rows (existing frontend)."""
+    for i in range(3):
+        _create_product(owner_client, name=f"NoLimit {i}", stock_qty=1)
+
+    res = owner_client.get("/products/?q=NoLimit")
+    assert res.status_code == 200
+    assert len(res.json()) == 3
+
+
+def test_products_search_is_shop_scoped(owner_client, app_client):
+    """Search only sees the current shop's products."""
+    _create_product(owner_client, name="ShopAUnique", stock_qty=1)
+
+    app_client.post(
+        "/auth/register",
+        json={
+            "shop_name": "Shop B",
+            "full_name": "Owner B",
+            "email": "owner-b-search@test.com",
+            "password": "test1234",
+        },
+    )
+    token_b = app_client.post(
+        "/auth/login",
+        data={"username": "owner-b-search@test.com", "password": "test1234"},
+    ).json()["access_token"]
+
+    res = app_client.get(
+        "/products/?q=ShopAUnique",
+        headers={"Authorization": f"Bearer {token_b}"},
+    )
+    assert res.status_code == 200
+    assert res.json() == []
+
+
+# ─── Location CRUD via inventory API ─────────────────────────────
+
+
+def test_create_custom_location(owner_client):
+    res = owner_client.post(
+        "/inventory/locations",
+        json={"name": "store-a", "is_default": False},
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["name"] == "store-a"
+    assert data["is_default"] is False
+
+    locs = owner_client.get("/inventory/locations").json()
+    assert any(l["name"] == "store-a" for l in locs)
+
+
+def test_create_duplicate_location_rejected(owner_client):
+    owner_client.post("/inventory/locations", json={"name": "store-x"})
+    res = owner_client.post("/inventory/locations", json={"name": "store-x"})
+    assert res.status_code == 400
+    assert "exists" in res.json()["detail"].lower()
+
+
+def test_cashier_cannot_create_location(cashier_client):
+    res = cashier_client.post(
+        "/inventory/locations",
+        json={"name": "store-cashier"},
     )
     assert res.status_code == 403
