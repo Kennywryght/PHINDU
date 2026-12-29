@@ -5,18 +5,30 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import func
-from sqlalchemy.orm import Session
+from sqlalchemy import func, or_
+from sqlalchemy.orm import Session, selectinload
 
 from app.api.dependencies import get_current_shop_id
 from app.api.deps import require_role
 from app.db.models.price_history import PriceHistory
-from app.db.models.product import Product
+from app.db.models.product import (
+    InventoryLocation,
+    PriceTier,
+    Product,
+    ProductPackSize,
+    StockBalance,
+    StockMovement,
+)
 from app.db.models.sale import Sale, SaleItem
 from app.db.models.stock import StockBatch
 from app.db.session import SessionLocal
 from app.schemas.product import (
     BulkProductCreate,
+    LocationStockOut,
+    PackSizeIn,
+    PackSizeOut,
+    PriceTierIn,
+    PriceTierOut,
     ProductCreate,
     ProductOut,
     ProductUpdate,
@@ -65,14 +77,135 @@ def get_db():
         db.close()
 
 
-def _product_to_out(product: Product, variant_count: int = 0) -> dict:
+# ── Helper: batch variant counts ────────────────────────────────
+
+
+def _variant_counts_for(
+    db: Session, product_ids: list[str], shop_id: str
+) -> dict[str, int]:
+    """Return {product_id: variant_count} for all ids in ONE query."""
+    if not product_ids:
+        return {}
+    rows = (
+        db.query(Product.parent_id, func.count(Product.id))
+        .filter(
+            Product.parent_id.in_(product_ids),
+            Product.shop_id == shop_id,
+            Product.is_deleted == False,
+        )
+        .group_by(Product.parent_id)
+        .all()
+    )
+    return {parent_id: int(count or 0) for parent_id, count in rows}
+
+
+def _variant_count_for(db: Session, product_id: str, shop_id: str) -> int:
+    """Single-product variant count (kept for endpoints that need one)."""
+    return _variant_counts_for(db, [product_id], shop_id).get(product_id, 0)
+
+
+# ── Helper: enriched product serialization ──────────────────────
+
+
+def _load_enrichment(
+    db: Session, product_ids: list[str], shop_id: str
+) -> dict:
+    """Batch-load pack sizes, price tiers, location stock and latest intake
+    cost for a set of products in a few queries (no N+1)."""
+    if not product_ids:
+        return {
+            "packs": {},
+            "tiers": {},
+            "stock": {},
+            "unit_cost": {},
+        }
+
+    packs_rows = (
+        db.query(ProductPackSize)
+        .filter(ProductPackSize.product_id.in_(product_ids))
+        .all()
+    )
+    packs: dict[str, list[ProductPackSize]] = {}
+    for p in packs_rows:
+        packs.setdefault(p.product_id, []).append(p)
+
+    tier_rows = (
+        db.query(PriceTier)
+        .filter(PriceTier.product_id.in_(product_ids))
+        .all()
+    )
+    tiers: dict[str, list[PriceTier]] = {}
+    for t in tier_rows:
+        tiers.setdefault(t.product_id, []).append(t)
+
+    stock_rows = (
+        db.query(StockBalance, InventoryLocation)
+        .join(
+            InventoryLocation,
+            InventoryLocation.id == StockBalance.location_id,
+        )
+        .filter(
+            StockBalance.product_id.in_(product_ids),
+            InventoryLocation.shop_id == shop_id,
+            InventoryLocation.is_deleted == False,
+        )
+        .all()
+    )
+    stock: dict[str, list[tuple[StockBalance, InventoryLocation]]] = {}
+    for bal, loc in stock_rows:
+        stock.setdefault(bal.product_id, []).append((bal, loc))
+
+    # Latest intake movement per product → derive unit cost.
+    latest_intakes = (
+        db.query(StockMovement)
+        .filter(
+            StockMovement.product_id.in_(product_ids),
+            StockMovement.movement_type == "intake",
+            StockMovement.total_cost.isnot(None),
+            StockMovement.pack_quantity.isnot(None),
+        )
+        .order_by(StockMovement.created_at.desc())
+        .all()
+    )
+    pack_base_qty = {
+        p.id: p.base_quantity for p in packs_rows
+    }
+    unit_cost: dict[str, Optional[float]] = {}
+    for mv in latest_intakes:
+        if mv.product_id in unit_cost:
+            continue
+        base_qty = (
+            pack_base_qty.get(mv.pack_size_id, 1)
+            if mv.pack_size_id
+            else 1
+        )
+        denom = (mv.pack_quantity or 0) * base_qty
+        if denom > 0 and mv.total_cost is not None:
+            unit_cost[mv.product_id] = round(mv.total_cost / denom, 4)
+        else:
+            unit_cost[mv.product_id] = None
+
     return {
+        "packs": packs,
+        "tiers": tiers,
+        "stock": stock,
+        "unit_cost": unit_cost,
+    }
+
+
+def _product_to_out(
+    product: Product,
+    variant_count: int = 0,
+    enrichment: Optional[dict] = None,
+) -> dict:
+    base = {
         "id": product.id,
         "shop_id": product.shop_id,
         "name": product.name,
         "category": product.category,
         "type": product.type,
         "unit": product.unit,
+        # Legacy fields (kept for backward compatibility).
         "selling_price": product.selling_price or 0,
         "purchase_price": product.purchase_price or 0,
         "stock_qty": product.stock_qty or 0,
@@ -82,20 +215,46 @@ def _product_to_out(product: Product, variant_count: int = 0) -> dict:
         "low_stock_threshold": product.low_stock_threshold or 5,
         "is_parent": variant_count > 0,
         "variant_count": variant_count,
+        # New structured fields default to empty if no enrichment supplied.
+        "pack_sizes": [],
+        "price_tiers": [],
+        "location_stock": [],
+        "unit_cost": None,
     }
 
+    if enrichment:
+        packs = enrichment["packs"].get(product.id, [])
+        base["pack_sizes"] = [
+            PackSizeOut(
+                id=p.id, name=p.name, base_quantity=p.base_quantity
+            ).model_dump()
+            for p in packs
+        ]
 
-def _variant_count_for(db: Session, product_id: str, shop_id: str) -> int:
-    return (
-        db.query(func.count(Product.id))
-        .filter(
-            Product.parent_id == product_id,
-            Product.shop_id == shop_id,
-            Product.is_deleted == False,
-        )
-        .scalar()
-        or 0
-    )
+        tiers = enrichment["tiers"].get(product.id, [])
+        base["price_tiers"] = [
+            PriceTierOut(
+                id=t.id,
+                tier=t.tier,
+                pack_size_id=t.pack_size_id,
+                price=t.price,
+            ).model_dump()
+            for t in tiers
+        ]
+
+        stock_pairs = enrichment["stock"].get(product.id, [])
+        base["location_stock"] = [
+            LocationStockOut(
+                location_id=loc.id,
+                location_name=loc.name,
+                quantity=bal.quantity or 0,
+            ).model_dump()
+            for bal, loc in stock_pairs
+        ]
+
+        base["unit_cost"] = enrichment["unit_cost"].get(product.id)
+
+    return base
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -161,18 +320,17 @@ def batch_restock(
             detail=f"Cannot restock deleted products: {', '.join(deleted)}",
         )
 
+    variant_counts = _variant_counts_for(db, product_ids, shop_id)
     for item in payload.items:
         product = by_id[item.product_id]
-        if product.parent_id is None:
-            vc = _variant_count_for(db, product.id, shop_id)
-            if vc > 0:
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        f"Cannot restock parent product '{product.name}' — "
-                        f"restock its {vc} variant(s) instead"
-                    ),
-                )
+        if product.parent_id is None and variant_counts.get(product.id, 0) > 0:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Cannot restock parent product '{product.name}' — "
+                    f"restock its {variant_counts[product.id]} variant(s) instead"
+                ),
+            )
 
     now = datetime.utcnow()
     created_batches = []
@@ -354,9 +512,13 @@ def bulk_create_product(
         db.refresh(v)
 
     vc = _variant_count_for(db, parent.id, shop_id)
+    all_ids = [parent.id] + [v.id for v in created_variants]
+    enrichment = _load_enrichment(db, all_ids, shop_id)
     return {
-        "parent": _product_to_out(parent, variant_count=vc),
-        "variants": [_product_to_out(v) for v in created_variants],
+        "parent": _product_to_out(parent, variant_count=vc, enrichment=enrichment),
+        "variants": [
+            _product_to_out(v, enrichment=enrichment) for v in created_variants
+        ],
         "variant_count": len(created_variants),
     }
 
@@ -490,18 +652,17 @@ def bulk_restock(
             detail=f"Cannot restock deleted products: {', '.join(deleted)}",
         )
 
+    variant_counts = _variant_counts_for(db, product_ids, shop_id)
     for item in payload.items:
         product = by_id[item.product_id]
-        if product.parent_id is None:
-            vc = _variant_count_for(db, product.id, shop_id)
-            if vc > 0:
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        f"Cannot restock parent product '{product.name}' — "
-                        f"restock its variants instead"
-                    ),
-                )
+        if product.parent_id is None and variant_counts.get(product.id, 0) > 0:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Cannot restock parent product '{product.name}' — "
+                    f"restock its variants instead"
+                ),
+            )
 
     now = datetime.utcnow()
     for item in payload.items:
@@ -562,6 +723,41 @@ def create_product(
     )
 
     db.add(new_product)
+    db.flush()
+
+    # Create pack sizes (base unit "piece" is implicit; only store user-defined ones)
+    for ps in product.pack_sizes:
+        db.add(
+            ProductPackSize(
+                product_id=new_product.id,
+                name=ps.name,
+                base_quantity=ps.base_quantity,
+            )
+        )
+    db.flush()
+
+    # Create price tiers (validate pack_size_id belongs to this product)
+    own_pack_ids = {
+        row.id
+        for row in db.query(ProductPackSize.id)
+        .filter(ProductPackSize.product_id == new_product.id)
+        .all()
+    }
+    for pt in product.price_tiers:
+        if pt.pack_size_id is not None and pt.pack_size_id not in own_pack_ids:
+            raise HTTPException(
+                status_code=400,
+                detail=f"pack_size_id {pt.pack_size_id} does not belong to this product",
+            )
+        db.add(
+            PriceTier(
+                product_id=new_product.id,
+                tier=pt.tier,
+                pack_size_id=pt.pack_size_id,
+                price=pt.price,
+            )
+        )
+
     db.commit()
     db.refresh(new_product)
 
@@ -598,7 +794,8 @@ def create_product(
         )
     db.commit()
 
-    return _product_to_out(new_product)
+    enrichment = _load_enrichment(db, [new_product.id], shop_id)
+    return _product_to_out(new_product, enrichment=enrichment)
 
 
 @router.get("/", response_model=list[ProductOut])
@@ -614,6 +811,14 @@ def get_products(
             "Parents WITH children are excluded. Used by POS."
         ),
     ),
+    q: Optional[str] = Query(
+        None,
+        description="Case-insensitive search on product name/category.",
+    ),
+    limit: Optional[int] = Query(
+        None, ge=1, le=500, description="Page size (None = no pagination)."
+    ),
+    offset: int = Query(0, ge=0, description="Pagination offset."),
     db: Session = Depends(get_db),
     shop_id: str = Depends(get_current_shop_id),
 ):
@@ -626,29 +831,49 @@ def get_products(
     if parents_only:
         query = query.filter(Product.parent_id.is_(None))
 
-    products = query.order_by(Product.name).all()
+    # Server-side search
+    if q:
+        like = f"%{q.strip()}%"
+        query = query.filter(
+            or_(
+                Product.name.ilike(like),
+                Product.category.ilike(like),
+            )
+        )
 
-    # If leaf_only, exclude parents that have children
+    # leaf_only: exclude parents that have children (single subquery, not N+1)
     if leaf_only:
-        parent_ids_with_children = {
-            row.parent_id
-            for row in db.query(Product.parent_id)
+        parent_ids_with_children = (
+            db.query(Product.parent_id)
             .filter(
                 Product.shop_id == shop_id,
                 Product.parent_id.isnot(None),
                 Product.is_deleted == False,
             )
             .distinct()
-            .all()
-            if row.parent_id
-        }
-        products = [p for p in products if p.id not in parent_ids_with_children]
+        )
+        query = query.filter(Product.id.notin_(parent_ids_with_children))
 
-    result = []
-    for p in products:
-        vc = _variant_count_for(db, p.id, shop_id)
-        result.append(_product_to_out(p, variant_count=vc))
-    return result
+    query = query.order_by(Product.name)
+
+    if limit is not None:
+        products = query.offset(offset).limit(limit).all()
+    else:
+        products = query.offset(offset).all() if offset else query.all()
+
+    # Batch variant counts and enrichment (no N+1)
+    product_ids = [p.id for p in products]
+    vcounts = _variant_counts_for(db, product_ids, shop_id)
+    enrichment = _load_enrichment(db, product_ids, shop_id)
+
+    return [
+        _product_to_out(
+            p,
+            variant_count=vcounts.get(p.id, 0),
+            enrichment=enrichment,
+        )
+        for p in products
+    ]
 
 
 @router.get("/{product_id}", response_model=ProductOut)
@@ -665,7 +890,8 @@ def get_product(
     if not product:
         raise HTTPException(status_code=404, detail="Product not found")
     vc = _variant_count_for(db, product_id, shop_id)
-    return _product_to_out(product, variant_count=vc)
+    enrichment = _load_enrichment(db, [product_id], shop_id)
+    return _product_to_out(product, variant_count=vc, enrichment=enrichment)
 
 
 @router.get("/{product_id}/price-history")
@@ -1140,7 +1366,8 @@ def update_product(
     db.commit()
     db.refresh(product)
     vc = _variant_count_for(db, product_id, shop_id)
-    return _product_to_out(product, variant_count=vc)
+    enrichment = _load_enrichment(db, [product_id], shop_id)
+    return _product_to_out(product, variant_count=vc, enrichment=enrichment)
 
 
 @router.get("/{product_id}/restock-prediction")
