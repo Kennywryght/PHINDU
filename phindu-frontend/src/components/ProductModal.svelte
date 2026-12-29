@@ -1,6 +1,6 @@
 <script>
   import { createEventDispatcher, onMount } from "svelte";
-  import { X, Package, TrendingUp, PackagePlus, Clock, Plus } from "lucide-svelte";
+  import { X, Package, TrendingUp, PackagePlus, Clock, Calculator } from "lucide-svelte";
   import API from "../api/api";
   import PriceHistoryModal from "./PriceHistoryModal.svelte";
   import RestockHistoryModal from "./RestockHistoryModal.svelte";
@@ -24,6 +24,29 @@
   let useNewCategory = false;
   let newCategoryName = "";
 
+  // ── Locations (retail / wholesale) ──
+  let locations = [];
+  let loadingLocations = true;
+  let defaultLocationId = null;
+
+  // ── Pack sizes (existing product only) ──
+  // For editing, pack sizes live on the product and are edited separately
+  // (future step). Here we only let the user pick an existing pack when
+  // recording an opening intake.
+  let existingPacks = [];
+  let selectedPackId = null;
+
+  // ── New-intake entry (create mode or add stock) ──
+  let packsReceived = null;       // number of packs received
+  let totalOrderCost = null;      // total order cost for the intake
+  let intakeNote = "";
+
+  // ── Price tiers ──
+  let retailPrice = 0;
+  let wholesalePrice = 0;
+  let showWholesale = false;
+
+  // ── Legacy fields (kept for compatibility) ──
   let form = {
     name: "",
     category: "",
@@ -49,8 +72,36 @@
       low_stock_threshold: product.low_stock_threshold || 5,
     };
     isVariantMode = !!product.parent_id;
-    // If editing a product with a category, reflect that (dropdown shows it once loaded)
+
+    // Seed prices from existing tiers if present
+    existingPacks = product.pack_sizes || [];
+    const tiers = product.price_tiers || [];
+    const retailTier = tiers.find((t) => t.tier === "retail" && !t.pack_size_id);
+    const wholesaleTier = tiers.find((t) => t.tier === "wholesale" && !t.pack_size_id);
+    if (retailTier) retailPrice = retailTier.price || 0;
+    else if (product.selling_price) retailPrice = product.selling_price;
+    if (wholesaleTier) {
+      wholesalePrice = wholesaleTier.price || 0;
+      showWholesale = true;
+    }
   }
+
+  // ── Derived: base quantity of the selected pack (pieces per pack) ──
+  $: selectedPack = existingPacks.find((p) => p.id === selectedPackId) || null;
+  $: basePerPack = selectedPack ? selectedPack.base_quantity : 1;
+
+  // ── Derived: computed unit cost from intake fields (read-only) ──
+  $: computedUnitCost =
+    packsReceived > 0 && totalOrderCost >= 0
+      ? totalOrderCost / (packsReceived * basePerPack)
+      : 0;
+
+  // ── Derived: total base units that will be added ──
+  $: computedBaseQty =
+    packsReceived > 0 ? packsReceived * basePerPack : 0;
+
+  // ── Derived: is this a parent-only product (no price/stock)? ──
+  $: isParentProduct = !product && !isVariantMode && !form.parent_id && false;
 
   onMount(async () => {
     // Load parents
@@ -63,7 +114,7 @@
       loadingParents = false;
     }
 
-    // Load categories from backend
+    // Load categories
     try {
       const res = await API.get("/products/categories");
       categories = res.data || [];
@@ -74,7 +125,20 @@
       loadingCategories = false;
     }
 
-    // Load restock prediction (existing product only)
+    // Load locations (retail / wholesale)
+    try {
+      const res = await API.get("/inventory/locations");
+      locations = res.data || [];
+      const def = locations.find((l) => l.is_default) || locations[0];
+      defaultLocationId = def ? def.id : null;
+    } catch (err) {
+      console.error("Failed to load locations", err);
+      locations = [];
+    } finally {
+      loadingLocations = false;
+    }
+
+    // Restock prediction (existing product only)
     if (product && product.id) {
       try {
         const predRes = await API.get(`/products/${product.id}/restock-prediction`);
@@ -88,7 +152,7 @@
   function handleSubmit() {
     const payload = { ...form };
 
-    // If "new category" mode is on, use the typed name
+    // Category handling
     if (useNewCategory) {
       const trimmed = newCategoryName.trim();
       if (!trimmed) {
@@ -98,13 +162,64 @@
       payload.category = trimmed;
     }
 
+    // Validation: variant requires a selling price > 0
     if (payload.parent_id) {
-      if (!payload.selling_price || payload.selling_price <= 0) {
-        alert("Variant requires a selling price > 0");
+      if (!retailPrice || retailPrice <= 0) {
+        alert("Variant requires a retail selling price > 0");
         return;
       }
     }
     if (payload.parent_id === "") payload.parent_id = null;
+
+    // Keep legacy fields in sync with the new inputs for backward compat.
+    payload.selling_price = retailPrice || 0;
+    payload.purchase_price = computedUnitCost || 0;
+    payload.stock_qty = computedBaseQty || 0;
+
+    // Build the new structured payload expected by ProductCreate.
+    // Pack sizes: if a pack is selected and this is a create, send it.
+    const packSizesForPayload = [];
+    const priceTiersForPayload = [];
+
+    // If the user selected a pack (create mode), or defined one previously,
+    // include it so the backend can wire the intake/tier correctly.
+    if (!product && selectedPackId) {
+      const p = existingPacks.find((p) => p.id === selectedPackId);
+      if (p) {
+        packSizesForPayload.push({
+          name: p.name,
+          base_quantity: p.base_quantity,
+        });
+      }
+    }
+
+    if (retailPrice > 0) {
+      priceTiersForPayload.push({
+        tier: "retail",
+        price: retailPrice,
+        pack_size_id: null,
+      });
+    }
+    if (showWholesale && wholesalePrice > 0) {
+      priceTiersForPayload.push({
+        tier: "wholesale",
+        price: wholesalePrice,
+        pack_size_id: null,
+      });
+    }
+
+    payload.pack_sizes = packSizesForPayload;
+    payload.price_tiers = priceTiersForPayload;
+
+    // Intake data for create mode (wired by Products.svelte -> API intake)
+    payload._intake = {
+      packs_received: packsReceived || 0,
+      total_order_cost: totalOrderCost || 0,
+      pack_size_id: selectedPackId || null,
+      location_id: defaultLocationId,
+      note: intakeNote || null,
+    };
+
     dispatch("save", payload);
   }
 
@@ -191,6 +306,15 @@
       form.category = val;
     }
   }
+
+  // Format unit cost for display
+  $: unitCostDisplay =
+    computedUnitCost > 0
+      ? computedUnitCost.toLocaleString(undefined, {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2,
+        })
+      : "—";
 </script>
 
 <svelte:window on:keydown={handleKeydown} />
@@ -205,6 +329,7 @@
     </div>
 
     <form on:submit|preventDefault={handleSubmit}>
+      <!-- ── Identity ── -->
       <div class="form-group">
         <label for="p-name">Name</label>
         <input
@@ -301,46 +426,120 @@
         </div>
       </div>
 
-      <div class="form-row">
+      <!-- ── Pack + Intake (create mode only) ── -->
+      {#if !product}
+        <div class="section-divider">
+          <span>Stock &amp; Pack</span>
+        </div>
+
         <div class="form-group">
-          <label for="p-selling">
-            Selling Price {#if !isVariantMode}<span class="label-hint">(0 for parent)</span>{/if}
+          <label for="p-pack">Pack Size</label>
+          <select id="p-pack" bind:value={selectedPackId}>
+            <option value={null}>Single pieces (no pack)</option>
+            {#each existingPacks as pk}
+              <option value={pk.id}>
+                {pk.name} ({pk.base_quantity} {form.unit || "units"})
+              </option>
+            {/each}
+          </select>
+          <p class="hint">
+            Choose how you receive this product. A carton of 12 means one pack = 12 pieces.
+          </p>
+        </div>
+
+        <div class="form-row">
+          <div class="form-group">
+            <label for="p-packs-received">
+              Quantity Received <span class="label-hint">(packs)</span>
+            </label>
+            <input
+              id="p-packs-received"
+              type="number"
+              min="0"
+              step="1"
+              bind:value={packsReceived}
+              placeholder="e.g., 5"
+            />
+          </div>
+
+          <div class="form-group">
+            <label for="p-total-cost">
+              Total Order Cost <span class="label-hint">(all packs)</span>
+            </label>
+            <input
+              id="p-total-cost"
+              type="number"
+              min="0"
+              step="0.01"
+              bind:value={totalOrderCost}
+              placeholder="e.g., 60000"
+            />
+          </div>
+        </div>
+
+        <div class="unit-cost-card">
+          <div class="unit-cost-head">
+            <Calculator size={16} strokeWidth={2} />
+            <span>Calculated Unit Cost</span>
+          </div>
+          <div class="unit-cost-value">
+            {unitCostDisplay}
+            <span class="per-unit">per {form.unit || "unit"}</span>
+          </div>
+          {#if computedBaseQty > 0}
+            <p class="hint">
+              Adds {computedBaseQty} {form.unit || "units"} to stock.
+            </p>
+          {/if}
+        </div>
+      {/if}
+
+      <!-- ── Selling prices (retail / wholesale) ── -->
+      <div class="section-divider">
+        <span>Selling Prices</span>
+      </div>
+
+      <div class="form-group">
+        <label for="p-retail">
+          Retail Price <span class="label-hint">(per {form.unit || "unit"})</span>
+        </label>
+        <input
+          id="p-retail"
+          type="number"
+          step="0.01"
+          min="0"
+          bind:value={retailPrice}
+        />
+      </div>
+
+      <div class="form-group checkbox-group">
+        <label class="checkbox-label">
+          <input type="checkbox" bind:checked={showWholesale} />
+          <span>Also set a wholesale price</span>
+        </label>
+      </div>
+
+      {#if showWholesale}
+        <div class="form-group">
+          <label for="p-wholesale">
+            Wholesale Price <span class="label-hint">(per {form.unit || "unit"})</span>
           </label>
           <input
-            id="p-selling"
+            id="p-wholesale"
             type="number"
             step="0.01"
             min="0"
-            bind:value={form.selling_price}
+            bind:value={wholesalePrice}
           />
         </div>
+      {/if}
 
-        <div class="form-group">
-          <label for="p-purchase">
-            Purchase Price {#if !isVariantMode}<span class="label-hint">(0 for parent)</span>{/if}
-          </label>
-          <input
-            id="p-purchase"
-            type="number"
-            step="0.01"
-            min="0"
-            bind:value={form.purchase_price}
-          />
-        </div>
+      <div class="form-group">
+        <label for="p-threshold">Low Stock Alert At</label>
+        <input id="p-threshold" type="number" min="0" bind:value={form.low_stock_threshold} />
       </div>
 
-      <div class="form-row">
-        <div class="form-group">
-          <label for="p-stock">Stock Quantity</label>
-          <input id="p-stock" type="number" min="0" bind:value={form.stock_qty} />
-        </div>
-
-        <div class="form-group">
-          <label for="p-threshold">Low Stock Alert At</label>
-          <input id="p-threshold" type="number" min="0" bind:value={form.low_stock_threshold} />
-        </div>
-      </div>
-
+      <!-- ── Edit-mode-only: quick actions + prediction ── -->
       {#if product}
         {#if restockPrediction && restockPrediction.method !== "no_data"}
           <div class="prediction-hint {predictionClass(restockPrediction)}">
@@ -408,7 +607,7 @@
     background: var(--surface, #fff);
     border-radius: 12px;
     padding: 1.5rem;
-    max-width: 500px;
+    max-width: 520px;
     width: 100%;
     max-height: 90vh;
     overflow-y: auto;
@@ -419,7 +618,7 @@
     display: flex;
     justify-content: space-between;
     align-items: center;
-    margin-bottom: 1.25rem;
+    margin-bottom: 1rem;
     gap: 0.5rem;
   }
 
@@ -439,7 +638,6 @@
     color: var(--text-light, #6b7280);
     line-height: 0;
   }
-
   .close-btn:hover {
     background: var(--background, #f9fafb);
   }
@@ -452,6 +650,25 @@
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: 0.75rem;
+  }
+
+  .section-divider {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin: 0.75rem 0 0.6rem;
+    font-size: 0.72rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-light, #6b7280);
+  }
+  .section-divider::before,
+  .section-divider::after {
+    content: "";
+    flex: 1;
+    height: 1px;
+    background: var(--border, #e5e7eb);
   }
 
   .checkbox-group {
@@ -470,7 +687,6 @@
     color: var(--text, #111827);
     margin: 0;
   }
-
   .checkbox-label input {
     width: auto;
     cursor: pointer;
@@ -487,7 +703,7 @@
   .label-hint {
     font-weight: 400;
     color: var(--text-light, #6b7280);
-    font-size: 0.8rem;
+    font-size: 0.78rem;
   }
 
   .hint {
@@ -496,7 +712,7 @@
     gap: 0.35rem;
     font-size: 0.8rem;
     color: var(--text-light, #6b7280);
-    margin: 0.4rem 0 0;
+    margin: 0.35rem 0 0;
   }
 
   input,
@@ -510,7 +726,6 @@
     color: var(--text, #111827);
     box-sizing: border-box;
   }
-
   input:focus,
   select:focus {
     outline: none;
@@ -538,6 +753,41 @@
   .btn-cancel-new:hover {
     color: var(--text, #111827);
     border-color: var(--text-light, #6b7280);
+  }
+
+  /* ── Unit cost card ── */
+  .unit-cost-card {
+    background: linear-gradient(135deg, #f0fdf4 0%, #ecfccb 100%);
+    border: 1px solid #bbf7d0;
+    border-radius: 10px;
+    padding: 0.85rem 1rem;
+    margin-bottom: 0.85rem;
+  }
+
+  .unit-cost-head {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-size: 0.75rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: #166534;
+    margin-bottom: 0.35rem;
+  }
+
+  .unit-cost-value {
+    font-size: 1.4rem;
+    font-weight: 700;
+    color: #14532d;
+    line-height: 1.1;
+  }
+
+  .per-unit {
+    font-size: 0.75rem;
+    font-weight: 500;
+    color: #166534;
+    margin-left: 0.35rem;
   }
 
   .prediction-hint {
@@ -602,7 +852,6 @@
     color: var(--primary, #0f6b3e);
     transition: all 0.15s;
   }
-
   .action-card:hover {
     border-color: var(--primary, #0f6b3e);
     background: #f0fdf4;
