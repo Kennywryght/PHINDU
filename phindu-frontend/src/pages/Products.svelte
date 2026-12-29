@@ -26,6 +26,7 @@
     Wand2,
     Package,
     Coins,
+    Store,
   } from "lucide-svelte";
   import Layout from "../components/Layout.svelte";
   import ProductModal from "../components/ProductModal.svelte";
@@ -65,8 +66,6 @@
   let bulkWorking = false;
 
   // ── Save state ──
-  // `saving` guards against double-submits: once true, handleSave()
-  // short-circuits and the modal's Save button is disabled.
   let saving = false;
 
   // ── Toast ──
@@ -111,16 +110,7 @@
 
   onMount(async () => {
     attentionDismissedToday = checkDismissedToday();
-
-    // Load products first — the table is the primary view and must paint
-    // as soon as possible.
     await fetchProducts();
-
-    // Then kick off categories + attention alerts in parallel WITHOUT
-    // awaiting them. Categories render into the <select> the moment they
-    // arrive (the select also derives from `products`, so it's usable
-    // even before this resolves). This is what makes the page feel fast:
-    // nothing on screen waits for these two calls.
     fetchCategories();
     fetchAttentionAlerts();
   });
@@ -160,31 +150,15 @@
       selectedIds = new Set([...selectedIds].filter((id) => visible.has(id)));
 
       buildGroups();
-      fetchPredictions();
+      // Predictions are no longer fetched per-product here.
+      // The product list itself returns no prediction field; the restock
+      // prediction is fetched lazily when the drawer / modal opens.
+      predictions = {};
     } catch (err) {
       console.error("Failed to fetch products", err);
     } finally {
       loading = false;
     }
-  }
-
-  async function fetchPredictions() {
-    const sellable = products.filter(
-      (p) => !p.is_deleted && !p.archived && (p.parent_id || !isParentOfVariants(p.id))
-    );
-
-    const results = {};
-    await Promise.all(
-      sellable.map(async (p) => {
-        try {
-          const res = await API.get(`/products/${p.id}/restock-prediction`);
-          results[p.id] = res.data;
-        } catch {
-          /* ignore */
-        }
-      })
-    );
-    predictions = results;
   }
 
   async function fetchAttentionAlerts() {
@@ -294,7 +268,6 @@
     return true;
   }
 
-  // Auto-expand parents whose variants match when the parent itself doesn't.
   $: if (search.trim() || selectedCategory || reviewMode) {
     grouped.forEach((g) => {
       if (g.variants.length === 0) return;
@@ -329,6 +302,40 @@
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   })();
 
+  // ── Inventory helpers ──
+  // Sum base-unit stock across all locations. Falls back to legacy
+  // stock_qty when the product has no location balances yet (pre-migration
+  // data or products created via the legacy path).
+  function totalStock(p) {
+    if (p.location_stock && p.location_stock.length > 0) {
+      return p.location_stock.reduce((sum, ls) => sum + Number(ls.quantity || 0), 0);
+    }
+    return Number(p.stock_qty || 0);
+  }
+
+  function locationBreakdown(p) {
+    const ls = p.location_stock || [];
+    return ls
+      .filter((x) => Number(x.quantity || 0) > 0)
+      .sort((a, b) => Number(b.quantity) - Number(a.quantity));
+  }
+
+  // Retail/wholesale price lookup. Falls back to legacy selling_price for
+  // products without tiers yet.
+  function tierPrice(p, tier) {
+    const tiers = p.price_tiers || [];
+    const match = tiers.find((t) => t.tier === tier && !t.pack_size_id);
+    if (match) return match.price;
+    return null;
+  }
+  function retailPriceOf(p) {
+    const tp = tierPrice(p, "retail");
+    return tp !== null ? tp : Number(p.selling_price || 0);
+  }
+  function wholesalePriceOf(p) {
+    return tierPrice(p, "wholesale");
+  }
+
   $: summary = (() => {
     let count = 0;
     let valueSell = 0;
@@ -342,10 +349,12 @@
       leafList.forEach((p) => {
         if (p.is_deleted || p.archived) return;
         count += 1;
-        valueSell += (Number(p.selling_price) || 0) * (Number(p.stock_qty) || 0);
-        valueCost += (Number(p.purchase_price) || 0) * (Number(p.stock_qty) || 0);
+        const stock = totalStock(p);
+        valueSell += Number(retailPriceOf(p) || 0) * stock;
+        const unitCost =
+          p.unit_cost != null ? Number(p.unit_cost) : Number(p.purchase_price || 0);
+        valueCost += unitCost * stock;
         const threshold = Number(p.low_stock_threshold ?? 5);
-        const stock = Number(p.stock_qty ?? 0);
         if (stock <= threshold) lowCount += 1;
       });
     });
@@ -446,12 +455,10 @@
     if (!confirm(`Archive ${selectedIds.size} product(s)?`)) return;
     await runBulk("/products/bulk-archive");
   }
-
   async function bulkUnarchive() {
     if (!confirm(`Unarchive ${selectedIds.size} product(s)?`)) return;
     await runBulk("/products/bulk-unarchive");
   }
-
   async function bulkSoftDelete() {
     if (
       !confirm(
@@ -462,17 +469,12 @@
       return;
     await runBulk("/products/bulk-soft-delete");
   }
-
   async function bulkRestore() {
     if (!confirm(`Restore ${selectedIds.size} product(s)?`)) return;
     await runBulk("/products/bulk-restore");
   }
 
   // ── Handlers ──
-
-  // Fire-and-forget refresh after a successful save. We do NOT await this
-  // from handleSave — the modal closes and the toast shows immediately,
-  // and the list catches up in the background.
   function postSaveRefresh() {
     fetchProducts();
     fetchCategories();
@@ -480,17 +482,53 @@
   }
 
   async function handleSave(productData) {
-    // Double-submit guard. A second click while the first request is
-    // in flight returns immediately without firing another POST/PUT.
     if (saving) return;
-
     saving = true;
     const wasEditing = !!editingProduct;
+
+    // Split out the intake directive the modal sends — it's not part of
+    // ProductCreate and must be applied as a separate /inventory/intake
+    // call after the product exists.
+    const { _intake, ...productPayload } = productData || {};
+
     try {
+      let savedProduct;
       if (editingProduct) {
-        await API.put(`/products/${editingProduct.id}`, productData);
+        const res = await API.put(`/products/${editingProduct.id}`, productPayload);
+        savedProduct = res.data;
       } else {
-        await API.post("/products/", productData);
+        const res = await API.post("/products/", productPayload);
+        savedProduct = res.data;
+      }
+
+      // Record opening stock via intake if the user filled in packs +
+      // total cost. The product was created with stock_qty = 0 in the new
+      // flow, so this intake is the *only* place stock enters the ledger.
+      if (
+        !wasEditing &&
+        _intake &&
+        Number(_intake.packs_received) > 0 &&
+        savedProduct?.id
+      ) {
+        try {
+          await API.post("/inventory/intake", {
+            product_id: savedProduct.id,
+            location_id: _intake.location_id,
+            pack_size_id: _intake.pack_size_id || null,
+            pack_quantity: Number(_intake.packs_received),
+            total_cost: Number(_intake.total_order_cost || 0),
+            note: _intake.note || null,
+          });
+        } catch (intakeErr) {
+          // Product exists but intake failed — surface a clear message but
+          // keep the product (it can be restocked from the drawer).
+          showToast(
+            "Product created, but stock intake failed: " +
+              (intakeErr.response?.data?.detail || "Unknown error"),
+            "warn",
+            4000
+          );
+        }
       }
 
       closeModal();
@@ -565,7 +603,6 @@
       showToast("Archive failed", "error");
     }
   }
-
   async function handleUnarchive(id) {
     try {
       await API.put(`/products/unarchive/${id}`);
@@ -575,7 +612,6 @@
       showToast("Unarchive failed", "error");
     }
   }
-
   async function handleRestore(id) {
     try {
       await API.put(`/products/restore/${id}`);
@@ -590,7 +626,6 @@
     editingProduct = product;
     showModal = true;
   }
-
   function closeModal() {
     showModal = false;
     editingProduct = null;
@@ -600,12 +635,10 @@
     restockingProduct = product;
     showRestockModal = true;
   }
-
   function closeRestockModal() {
     showRestockModal = false;
     restockingProduct = null;
   }
-
   function handleRestockSaved() {
     closeRestockModal();
     showToast("Stock updated", "success");
@@ -616,32 +649,26 @@
     drawerProduct = product;
     showDrawer = true;
   }
-
   function closeDrawer() {
     showDrawer = false;
     drawerProduct = null;
   }
-
   function handleDrawerEdit(product) {
     closeDrawer();
     openModal(product);
   }
-
   function handleDrawerRestock(product) {
     closeDrawer();
     openRestockModal(product);
   }
-
   async function handleDrawerArchive(product) {
     await handleArchive(product.id);
     closeDrawer();
   }
-
   async function handleDrawerUnarchive(product) {
     await handleUnarchive(product.id);
     closeDrawer();
   }
-
   async function handleDrawerSoftDelete(product) {
     await handleSoftDelete(product);
     closeDrawer();
@@ -650,11 +677,9 @@
   function openBatchRestock() {
     showBatchRestock = true;
   }
-
   function closeBatchRestock() {
     showBatchRestock = false;
   }
-
   function handleBatchRestockSaved() {
     showToast("Batch restock saved", "success");
     postSaveRefresh();
@@ -672,6 +697,9 @@
     postSaveRefresh();
   }
 
+  // Prediction display — kept for when the drawer / modal populate it.
+  // Currently the products list doesn't ship per-product predictions,
+  // so these render the empty state.
   function predictionClass(pred) {
     if (!pred || pred.days_until_restock === null) return "";
     const d = pred.days_until_restock;
@@ -679,7 +707,6 @@
     if (d <= 7) return "pred-soon";
     return "pred-ok";
   }
-
   function predictionText(pred) {
     if (!pred) return null;
     if (pred.method === "no_data") return "No prediction yet";
@@ -692,8 +719,7 @@
 
   function isLowStock(p) {
     const threshold = Number(p.low_stock_threshold ?? 5);
-    const stock = Number(p.stock_qty ?? 0);
-    return !p.is_deleted && !p.archived && stock <= threshold;
+    return !p.is_deleted && !p.archived && totalStock(p) <= threshold;
   }
 
   function formatMoney(n) {
@@ -832,7 +858,7 @@
         <div class="sum-cell">
           <Wallet size={14} strokeWidth={2} class="sum-icon" />
           <div class="sum-body">
-            <span class="sum-label">Stock value (selling)</span>
+            <span class="sum-label">Stock value (retail)</span>
             <strong>MWK {formatMoney(summary.valueSell)}</strong>
           </div>
         </div>
@@ -896,7 +922,7 @@
                 </th>
                 <th>
                   <button type="button" class="sort-btn" on:click={() => handleSort("selling_price")}>
-                    Price
+                    Prices
                     <svelte:component this={sortIcon("selling_price")} size={13} strokeWidth={2} />
                   </button>
                 </th>
@@ -949,11 +975,22 @@
                     </div>
                   </td>
                   <td data-label="Category">{group.parent.category || "—"}</td>
-                  <td data-label="Price">
+                  <td data-label="Prices">
                     {#if group.variants.length > 0}
                       <span class="muted">—</span>
                     {:else}
-                      MWK {group.parent.selling_price?.toLocaleString()}
+                      <div class="price-cell">
+                        <div class="price-row">
+                          <span class="price-tier-label">Retail</span>
+                          <strong>MWK {retailPriceOf(group.parent)?.toLocaleString()}</strong>
+                        </div>
+                        {#if wholesalePriceOf(group.parent) !== null}
+                          <div class="price-row small">
+                            <span class="price-tier-label">Wholesale</span>
+                            <span>MWK {wholesalePriceOf(group.parent)?.toLocaleString()}</span>
+                          </div>
+                        {/if}
+                      </div>
                     {/if}
                   </td>
                   <td data-label="Stock">
@@ -961,7 +998,17 @@
                       <span class="muted">—</span>
                     {:else}
                       <div class="stock-cell">
-                        <span class:low-stock-num={parentLow}>{group.parent.stock_qty}</span>
+                        <span class:low-stock-num={parentLow}>{totalStock(group.parent)}</span>
+                        {#if locationBreakdown(group.parent).length > 1}
+                          <div class="loc-breakdown">
+                            {#each locationBreakdown(group.parent) as ls}
+                              <span class="loc-chip">
+                                <Store size={9} strokeWidth={2} />
+                                {ls.location_name}: {ls.quantity}
+                              </span>
+                            {/each}
+                          </div>
+                        {/if}
                         {#if pred && pred.method !== "no_data"}
                           <span class="prediction-tag {predictionClass(pred)}">
                             <Clock size={10} strokeWidth={2} />
@@ -1042,10 +1089,33 @@
                         </div>
                       </td>
                       <td data-label="Category">{variant.category || "—"}</td>
-                      <td data-label="Price">MWK {variant.selling_price?.toLocaleString()}</td>
+                      <td data-label="Prices">
+                        <div class="price-cell">
+                          <div class="price-row">
+                            <span class="price-tier-label">Retail</span>
+                            <strong>MWK {retailPriceOf(variant)?.toLocaleString()}</strong>
+                          </div>
+                          {#if wholesalePriceOf(variant) !== null}
+                            <div class="price-row small">
+                              <span class="price-tier-label">Wholesale</span>
+                              <span>MWK {wholesalePriceOf(variant)?.toLocaleString()}</span>
+                            </div>
+                          {/if}
+                        </div>
+                      </td>
                       <td data-label="Stock">
                         <div class="stock-cell">
-                          <span class:low-stock-num={vLow}>{variant.stock_qty}</span>
+                          <span class:low-stock-num={vLow}>{totalStock(variant)}</span>
+                          {#if locationBreakdown(variant).length > 1}
+                            <div class="loc-breakdown">
+                              {#each locationBreakdown(variant) as ls}
+                                <span class="loc-chip">
+                                  <Store size={9} strokeWidth={2} />
+                                  {ls.location_name}: {ls.quantity}
+                                </span>
+                              {/each}
+                            </div>
+                          {/if}
                           {#if vpred && vpred.method !== "no_data"}
                             <span class="prediction-tag {predictionClass(vpred)}">
                               <Clock size={10} strokeWidth={2} />
@@ -1136,12 +1206,17 @@
                 <div><span>Category</span><strong>{group.parent.category || "—"}</strong></div>
                 {#if group.variants.length === 0}
                   <div>
-                    <span>Price</span><strong>MWK {group.parent.selling_price?.toLocaleString()}</strong>
+                    <span>Retail</span><strong>MWK {retailPriceOf(group.parent)?.toLocaleString()}</strong>
                   </div>
+                  {#if wholesalePriceOf(group.parent) !== null}
+                    <div>
+                      <span>Wholesale</span><strong>MWK {wholesalePriceOf(group.parent)?.toLocaleString()}</strong>
+                    </div>
+                  {/if}
                   <div>
                     <span>Stock</span>
                     <strong class:low-stock-num={parentLow}>
-                      {group.parent.stock_qty}
+                      {totalStock(group.parent)}
                       {#if pred && pred.method !== "no_data"}
                         <span class="prediction-tag {predictionClass(pred)}">
                           <Clock size={10} strokeWidth={2} />
@@ -1150,6 +1225,16 @@
                       {/if}
                     </strong>
                   </div>
+                  {#if locationBreakdown(group.parent).length > 1}
+                    <div class="loc-mobile">
+                      {#each locationBreakdown(group.parent) as ls}
+                        <span class="loc-chip">
+                          <Store size={10} strokeWidth={2} />
+                          {ls.location_name}: {ls.quantity}
+                        </span>
+                      {/each}
+                    </div>
+                  {/if}
                 {/if}
               </div>
 
@@ -1177,8 +1262,8 @@
                         <div class="variant-text">
                           <div class="variant-name">{variant.name}</div>
                           <div class="variant-meta">
-                            MWK {variant.selling_price?.toLocaleString()} · Stock
-                            <span class:low-stock-num={vLow}>{variant.stock_qty}</span>
+                            MWK {retailPriceOf(variant)?.toLocaleString()} · Stock
+                            <span class:low-stock-num={vLow}>{totalStock(variant)}</span>
                             {#if vpred && vpred.method !== "no_data"}
                               · <span class="{predictionClass(vpred)}">{predictionText(vpred)}</span>
                             {/if}
@@ -1784,6 +1869,32 @@
     color: var(--text-light, #6b7280);
     font-size: 0.85rem;
   }
+
+  /* ── Price cell ── */
+  .price-cell {
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+  }
+  .price-row {
+    display: flex;
+    align-items: baseline;
+    gap: 0.35rem;
+    font-size: 0.9rem;
+  }
+  .price-row.small {
+    font-size: 0.78rem;
+    color: var(--text-light, #6b7280);
+  }
+  .price-tier-label {
+    font-size: 0.68rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    color: var(--text-light, #6b7280);
+  }
+
+  /* ── Stock cell ── */
   .stock-cell {
     display: flex;
     flex-direction: column;
@@ -1793,6 +1904,30 @@
     color: #b91c1c;
     font-weight: 700;
   }
+  .loc-breakdown {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.2rem;
+  }
+  .loc-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.15rem;
+    background: var(--background, #f3f4f6);
+    color: var(--text-light, #6b7280);
+    font-size: 0.68rem;
+    font-weight: 500;
+    padding: 0.1rem 0.35rem;
+    border-radius: 4px;
+    white-space: nowrap;
+  }
+  .loc-mobile {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem;
+    justify-content: flex-end;
+  }
+
   .prediction-tag {
     display: inline-flex;
     align-items: center;
