@@ -1,3 +1,5 @@
+"""Sale and SaleItem database models."""
+
 import uuid
 from datetime import datetime
 
@@ -41,7 +43,24 @@ class SaleItem(Base):
     total_price = Column(Float)
     cost_price = Column(Float)
 
+    # --- Inventory & pricing context (new) ---
+    # Records which location the stock was deducted from, the selling unit
+    # (pack size) used, the price tier applied, and the pack-level quantity.
+    # This keeps historical sales accurate even if product prices change later.
+    location_id = Column(
+        String, ForeignKey("inventory_locations.id"), nullable=True
+    )
+    pack_size_id = Column(
+        String, ForeignKey("product_pack_sizes.id"), nullable=True
+    )
+    pack_quantity = Column(Float, nullable=True)  # packs sold (e.g. 2 cartons)
+    price_tier = Column(String, nullable=True)  # "retail" | "wholesale"
+    unit_price_at_sale = Column(Float, nullable=True)  # immutable snapshot
+    unit_cost_at_sale = Column(Float, nullable=True)  # immutable snapshot
+
     # Relationships
     shop = relationship("Shop", back_populates="sale_items")
     sale = relationship("Sale", back_populates="items")
     product = relationship("Product", back_populates="sale_items")
+    location = relationship("InventoryLocation")
+    pack_size = relationship("ProductPackSize")
